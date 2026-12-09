@@ -12,12 +12,21 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import streamlit as st
+import cv2
+import numpy as np
 from PIL import Image
 
 # Backend imports (Preserved unchanged)
 from area_detection.building_detection import detect_building_area_percentage
 from api import get_rainfall_for_location
-from calculations import calculate_project_result
+from calculations import (
+    calculate_project_result,
+    estimate_construction_volumes,
+    DEFAULT_RUNOFF_COEFFICIENT,
+    DEFAULT_CURING_DAYS,
+)
+import fp_pipeline as fp
+from floorplan_tab import analyze as analyze_floorplan, CALIBRATION as FP_CALIBRATION
 
 # Database imports
 from database import (
@@ -354,46 +363,74 @@ if app_mode == "Site Analysis (New Project)":
     if "view_project_id" in st.session_state:
         del st.session_state["view_project_id"]
 
-    # ── INPUT SECTION ──
-    col1, col2, col3 = st.columns(3, gap="medium")
+    # ── INPUT METHOD SELECTOR ──
+    st.markdown("#### 🔍 Estimation Method")
+    analysis_method = st.radio(
+        "Choose estimation method:",
+        ["Aerial Image", "Floor plan calculation using AI"],
+        horizontal=True,
+        key="analysis_method",
+        label_visibility="collapsed",
+    )
 
-    with col1:
-        st.markdown("""
-        <div class="glass-card">
-            <div class="card-title">📷 Site Imagery</div>
-            <div class="card-desc">Upload drone / satellite / aerial photography</div>
-        """, unsafe_allow_html=True)
-        uploaded_file = st.file_uploader(
-            "Upload aerial image",
-            type=["png", "jpg", "jpeg", "bmp", "webp"],
-            label_visibility="collapsed",
-            key="site_image_uploader"
-        )
-        if uploaded_file:
-            st.image(uploaded_file, caption="Selected site image", use_container_width=True)
-        st.markdown("</div>", unsafe_allow_html=True)
+    # ── INPUT SECTION (2-Column Layout) ──
+    col1, col2 = st.columns(2, gap="medium")
 
-    with col2:
-        st.markdown("""
-        <div class="glass-card">
-            <div class="card-title">📍 Site Information</div>
-            <div class="card-desc">Location for historical rainfall + physical site area</div>
-        """, unsafe_allow_html=True)
-        address = st.text_input("Site Location / City", placeholder="e.g. Powai, Mumbai", key="site_address")
-        site_area = st.number_input("Total Site Area (m²)", min_value=1.0, value=10000.0, step=100.0, key="site_area")
-        runoff_coeff = st.number_input("Runoff Coefficient", min_value=0.05, max_value=1.0, value=0.80, step=0.05, key="runoff_coeff")
-        st.markdown("</div>", unsafe_allow_html=True)
+    if analysis_method == "Aerial Image":
+        with col1:
+            st.markdown("""
+            <div class="glass-card">
+                <div class="card-title">📷 Site Imagery</div>
+                <div class="card-desc">Upload drone / satellite / aerial photography</div>
+            """, unsafe_allow_html=True)
+            uploaded_file = st.file_uploader(
+                "Upload aerial image",
+                type=["png", "jpg", "jpeg", "bmp", "webp"],
+                label_visibility="collapsed",
+                key="site_image_uploader"
+            )
+            if uploaded_file:
+                st.image(uploaded_file, caption="Selected site image", use_container_width=True)
+            st.markdown("</div>", unsafe_allow_html=True)
 
-    with col3:
-        st.markdown("""
-        <div class="glass-card">
-            <div class="card-title">⚙️ Construction Parameters</div>
-            <div class="card-desc">Volumes & curing duration for water demand</div>
-        """, unsafe_allow_html=True)
-        concrete_vol = st.number_input("Concrete Volume (m³)", min_value=0.0, value=100.0, step=10.0, key="concrete_vol")
-        plaster_vol = st.number_input("Plaster Volume (m³)", min_value=0.0, value=50.0, step=5.0, key="plaster_vol")
-        curing_days = st.number_input("Curing Duration (Days)", min_value=0, value=14, step=1, key="curing_days")
-        st.markdown("</div>", unsafe_allow_html=True)
+        with col2:
+            st.markdown("""
+            <div class="glass-card">
+                <div class="card-title">📍 Site Information</div>
+                <div class="card-desc">Location for rainfall lookup + physical site area</div>
+            """, unsafe_allow_html=True)
+            address = st.text_input("Site Location / City", placeholder="e.g. Powai, Mumbai", key="site_address")
+            site_area_sqft = st.number_input("Total Site Area (sq ft)", min_value=10.0, value=10000.0, step=500.0, key="site_area_sqft")
+            num_floors = st.number_input("Number of Floors", min_value=1, value=1, step=1, key="num_floors")
+            st.markdown("</div>", unsafe_allow_html=True)
+    else:
+        with col1:
+            st.markdown("""
+            <div class="glass-card">
+                <div class="card-title">📐 Floor Plan Imagery</div>
+                <div class="card-desc">Upload floor plan with printed dimensions (feet-inches / metres)</div>
+            """, unsafe_allow_html=True)
+            uploaded_file = st.file_uploader(
+                "Upload floor plan image",
+                type=["png", "jpg", "jpeg"],
+                label_visibility="collapsed",
+                key="floorplan_image_uploader"
+            )
+            if uploaded_file:
+                st.image(uploaded_file, caption="Selected floor plan", use_container_width=True)
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        with col2:
+            st.markdown("""
+            <div class="glass-card">
+                <div class="card-title">📍 Site Information</div>
+                <div class="card-desc">Location for rainfall lookup (area auto-calculated by AI)</div>
+            """, unsafe_allow_html=True)
+            address = st.text_input("Site Location / City", placeholder="e.g. Powai, Mumbai", key="site_address_fp")
+            num_floors = st.number_input("Number of Floors", min_value=1, value=1, step=1, key="num_floors_fp")
+            st.info("Floor plan dimensions and construction water demand are processed automatically in the backend from your floor plan image and number of floors.")
+            site_area_sqft = None
+            st.markdown("</div>", unsafe_allow_html=True)
 
     st.write("")
     _, center_col, _ = st.columns([1, 1.8, 1])
@@ -403,7 +440,8 @@ if app_mode == "Site Analysis (New Project)":
     # ── PROCESSING PIPELINE ──
     if analyze_clicked:
         if not uploaded_file:
-            st.error("📷 Please upload an aerial image of the site before running the analysis.")
+            img_label = "an aerial image of the site" if analysis_method == "Aerial Image" else "a floor plan image"
+            st.error(f"📷 Please upload {img_label} before running the analysis.")
             st.stop()
         if not address.strip():
             st.error("📍 Please enter a location / city address.")
@@ -411,13 +449,18 @@ if app_mode == "Site Analysis (New Project)":
 
         status_placeholder = st.empty()
         with status_placeholder.container():
-            st.markdown("""
+            step_desc = (
+                "Detecting rooftop area, fetching rainfall records, and computing water balance"
+                if analysis_method == "Aerial Image"
+                else "Running AI floor plan dimension detection, fetching rainfall, and computing water balance"
+            )
+            st.markdown(f"""
             <div class="glass-card" style="margin: 1.5rem 0; border: 1px solid #0284c7;">
                 <div style="display:flex; align-items:center; gap: 12px;">
                     <div style="font-size: 1.5rem;">⏳</div>
                     <div>
                         <strong style="font-size: 1.05rem;">Calculating Site Estimates...</strong>
-                        <div style="font-size: 0.85rem; opacity: 0.8;">Fetching rainfall records and computing water balance</div>
+                        <div style="font-size: 0.85rem; opacity: 0.8;">{step_desc}</div>
                     </div>
                 </div>
             </div>
@@ -433,15 +476,36 @@ if app_mode == "Site Analysis (New Project)":
 
         progress_bar.progress(30)
 
-        # 2. OpenCV Detection
-        try:
-            output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
-            detection = detect_building_area_percentage(temp_image_path, output_dir=output_dir)
-            rooftop_pct = detection["rooftop_percentage"]
-        except Exception as e:
-            status_placeholder.empty()
-            st.error(f"❌ Building detection failed: {e}")
-            st.stop()
+        # 2. Area Detection (Aerial OpenCV OR AI Floor Plan Pipeline)
+        floorplan_details = None
+        if analysis_method == "Aerial Image":
+            try:
+                site_area = float(site_area_sqft) * fp.SQM_PER_SQFT
+                output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+                detection = detect_building_area_percentage(temp_image_path, output_dir=output_dir)
+                rooftop_pct = detection["rooftop_percentage"]
+                rooftop_area_m2 = site_area * (rooftop_pct / 100.0)
+            except Exception as e:
+                status_placeholder.empty()
+                st.error(f"❌ Building detection failed: {e}")
+                st.stop()
+        else:
+            try:
+                img_bgr = cv2.imdecode(np.frombuffer(uploaded_file.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+                if img_bgr is None:
+                    raise ValueError("Could not decode the uploaded floor plan image.")
+                floorplan_details = analyze_floorplan(img_bgr)
+                if floorplan_details["estimated_sqm"] <= 0:
+                    status_placeholder.empty()
+                    st.error("❌ No room dimensions could be detected from this floor plan. Please upload a clearer image with printed dimensions.")
+                    st.stop()
+                site_area = float(floorplan_details["estimated_sqm"])
+                rooftop_pct = 100.0
+                rooftop_area_m2 = site_area
+            except Exception as e:
+                status_placeholder.empty()
+                st.error(f"❌ Floor plan AI detection failed: {e}")
+                st.stop()
 
         progress_bar.progress(60)
 
@@ -454,8 +518,15 @@ if app_mode == "Site Analysis (New Project)":
 
         progress_bar.progress(85)
 
-        # 4. Calculations
+        # 4. Backend Volume Estimation & Water Balance Calculations
         try:
+            runoff_coeff = DEFAULT_RUNOFF_COEFFICIENT
+            curing_days = DEFAULT_CURING_DAYS
+            est_vols = estimate_construction_volumes(rooftop_area_m2, num_floors=int(num_floors))
+            concrete_vol = est_vols["concrete_volume_m3"]
+            plaster_vol = est_vols["plaster_volume_m3"]
+            built_up_area_m2 = est_vols["built_up_area_m2"]
+
             result = calculate_project_result(
                 image_area_m2=site_area,
                 rooftop_percentage=rooftop_pct,
@@ -479,9 +550,13 @@ if app_mode == "Site Analysis (New Project)":
             "rainfall_mm": rainfall_mm,
             "site_area": site_area,
             "runoff_coeff": runoff_coeff,
+            "num_floors": int(num_floors),
+            "built_up_area_m2": built_up_area_m2,
             "location": address,
             "temp_image_path": temp_image_path,
             "original_filename": uploaded_file.name,
+            "analysis_method": analysis_method,
+            "floorplan_details": floorplan_details,
             "inputs": {
                 "runoff_coefficient": runoff_coeff,
                 "concrete_volume_m3": concrete_vol,
@@ -507,7 +582,7 @@ if app_mode == "Site Analysis (New Project)":
         </div>
         """, unsafe_allow_html=True)
 
-        s1, s2, s3, s4 = st.columns(4, gap="medium")
+        s1, s2, s3 = st.columns(3, gap="medium")
         with s1:
             st.markdown(f"""
             <div class="stat-box">
@@ -527,15 +602,6 @@ if app_mode == "Site Analysis (New Project)":
             </div>
             """, unsafe_allow_html=True)
         with s3:
-            st.markdown(f"""
-            <div class="stat-box">
-                <div class="stat-icon">🏠</div>
-                <div class="stat-val">{res['rooftop_area_m2']:,.1f} m²</div>
-                <div class="stat-lbl">Catchment Rooftop Area</div>
-                <div class="stat-sub">Effective runoff area</div>
-            </div>
-            """, unsafe_allow_html=True)
-        with s4:
             st.markdown(f"""
             <div class="stat-box">
                 <div class="stat-icon">📊</div>
@@ -590,6 +656,12 @@ if app_mode == "Site Analysis (New Project)":
                 <div class="stat-sub">{res['construction_water_demand_kl']:,.1f} kL required</div>
             </div>
             """, unsafe_allow_html=True)
+
+        if "num_floors" in data:
+            st.caption(
+                f"Estimated automatically for {data['num_floors']} floor(s) "
+                f"({data['inputs']['curing_duration_days']} days curing)."
+            )
 
         # ── 03 WATER BALANCE HERO ──
         st.markdown("""
@@ -712,7 +784,7 @@ if app_mode == "Site Analysis (New Project)":
             <div class="empty-state-icon">💧</div>
             <div class="empty-state-title">Ready to Analyze Site</div>
             <div class="empty-state-desc">
-                Upload an aerial image, configure the location and construction parameters above, then click <strong>⚡ ANALYZE SITE</strong> to calculate complete water yields and balances.
+                Upload a site or floor plan image, enter the location and number of floors above, then click <strong>⚡ ANALYZE SITE</strong> to calculate water yields, construction demand, and water balance.
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -758,7 +830,6 @@ elif app_mode == "Project History":
                 "Project ID": p["project_id"],
                 "Project Name": p["project_name"],
                 "Location": p["location"],
-                "Site Area": f"{p['site_area_m2']:,.0f} m²",
                 "Created At": p["created_at"],
                 "Status": p.get("status", "N/A"),
             })
@@ -827,8 +898,8 @@ elif app_mode == "Project History":
                             st.image(str(abs_img), caption=f"Saved image for {p_meta['project_id']}", use_container_width=True)
 
                 # Metadata & Input parameters card
-                st.markdown("#### 📋 Project & Construction Parameters")
-                param_c1, param_c2, param_c3, param_c4 = st.columns(4, gap="medium")
+                st.markdown("#### 📋 Project Summary")
+                param_c1, param_c2 = st.columns(2, gap="medium")
                 with param_c1:
                     st.markdown(f"""
                     <div class="stat-box">
@@ -839,24 +910,6 @@ elif app_mode == "Project History":
                     </div>
                     """, unsafe_allow_html=True)
                 with param_c2:
-                    st.markdown(f"""
-                    <div class="stat-box">
-                        <div class="stat-icon">🌐</div>
-                        <div class="stat-val">{p_meta['site_area_m2']:,.0f} m²</div>
-                        <div class="stat-lbl">Site Area</div>
-                        <div class="stat-sub">Physical boundary</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                with param_c3:
-                    st.markdown(f"""
-                    <div class="stat-box">
-                        <div class="stat-icon">🏠</div>
-                        <div class="stat-val">{p_res.get('rooftop_area_m2', 0):,.1f} m²</div>
-                        <div class="stat-lbl">Estimated Rooftop Area</div>
-                        <div class="stat-sub">{p_res.get('rooftop_percentage', 0):.2f}% coverage</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                with param_c4:
                     st.markdown(f"""
                     <div class="stat-box">
                         <div class="stat-icon">🌧️</div>

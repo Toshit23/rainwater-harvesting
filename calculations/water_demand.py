@@ -21,6 +21,34 @@ DEFAULT_CONCRETE_WATER_L_PER_M3 = 180.0
 DEFAULT_PLASTER_WATER_L_PER_M3 = 160.0
 DEFAULT_CURING_WATER_L_PER_M3_PER_DAY = 20.0
 
+# Standard RCC building thumb-rule factors per m2 of built-up floor area
+DEFAULT_CONCRETE_M3_PER_M2 = 0.38
+DEFAULT_PLASTER_M3_PER_M2 = 0.045
+DEFAULT_CURING_DAYS = 14
+
+
+def estimate_construction_volumes(
+    floor_area_m2: Union[int, float],
+    num_floors: int = 1,
+    concrete_m3_per_m2: Union[int, float] = DEFAULT_CONCRETE_M3_PER_M2,
+    plaster_m3_per_m2: Union[int, float] = DEFAULT_PLASTER_M3_PER_M2,
+) -> Dict[str, float]:
+    """Estimate concrete and plaster volumes from single-floor area and number of floors."""
+    area = validate_non_negative(floor_area_m2, "floor_area_m2")
+    if isinstance(num_floors, bool) or not isinstance(num_floors, (int, float)) or num_floors < 1:
+        raise ValueError(f"num_floors must be >= 1, got {num_floors}.")
+    floors = int(num_floors)
+    c_factor = validate_non_negative(concrete_m3_per_m2, "concrete_m3_per_m2")
+    p_factor = validate_non_negative(plaster_m3_per_m2, "plaster_m3_per_m2")
+
+    built_up_area_m2 = area * floors
+    return {
+        "num_floors": floors,
+        "built_up_area_m2": built_up_area_m2,
+        "concrete_volume_m3": built_up_area_m2 * c_factor,
+        "plaster_volume_m3": built_up_area_m2 * p_factor,
+    }
+
 
 def calculate_water_demand(
     concrete_volume_m3: Union[int, float] = 0.0,

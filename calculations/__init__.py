@@ -30,9 +30,11 @@ from .rainwater_yield import (
 )
 from .water_demand import (
     calculate_water_demand,
+    estimate_construction_volumes,
     DEFAULT_CONCRETE_WATER_L_PER_M3,
     DEFAULT_PLASTER_WATER_L_PER_M3,
     DEFAULT_CURING_WATER_L_PER_M3_PER_DAY,
+    DEFAULT_CURING_DAYS,
 )
 from .comparison import compare_supply_demand
 
@@ -132,10 +134,12 @@ __all__ = [
     "calculate_rooftop_area",
     "calculate_rainwater_yield",
     "calculate_water_demand",
+    "estimate_construction_volumes",
     "compare_supply_demand",
     "calculate_project_result",
     "DEFAULT_RUNOFF_COEFFICIENT",
     "DEFAULT_CONCRETE_WATER_L_PER_M3",
     "DEFAULT_PLASTER_WATER_L_PER_M3",
     "DEFAULT_CURING_WATER_L_PER_M3_PER_DAY",
+    "DEFAULT_CURING_DAYS",
 ]
